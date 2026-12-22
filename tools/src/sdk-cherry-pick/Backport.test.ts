@@ -6,7 +6,8 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 
 import { BackportOptions, backportAsync } from './Backport';
-import { GitHub } from './GitHub';
+import { prepareDraftAsync } from './DraftBackport';
+import { GitHub, StackEntry } from './GitHub';
 
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
 process.env.GIT_CONFIG_NOSYSTEM = '1';
@@ -53,7 +54,7 @@ before(() => {
   commit(
     seed,
     {
-      'con`flict.txt': '1\n',
+      'con`flict.txt': '1\nunchanged line\n',
       '.changeset/config.json': '{}\n',
       'packages/expo-foo/package.json': '{ "name": "expo-foo" }\n',
       'packages/expo-foo/CHANGELOG.md': CHANGELOG,
@@ -61,12 +62,16 @@ before(() => {
     'Initial commit'
   );
   git(seed, 'checkout', '-q', '-b', 'sdk-90');
-  commit(seed, { 'con`flict.txt': 'sdk\n', 'b.txt': 'b\n' }, 'sdk-90 changes');
+  commit(seed, { 'con`flict.txt': 'sdk\nunchanged line\n', 'b.txt': 'b\n' }, 'sdk-90 changes');
   git(seed, 'checkout', '-q', '-b', 'sdk-91');
   commit(seed, { '.changeset/config.json': null }, 'sdk-91 has no changesets');
   git(seed, 'branch', 'sdk-54', 'sdk-90');
   git(seed, 'checkout', '-q', 'main');
-  shas.conflict = commit(seed, { 'con`flict.txt': 'main\n' }, 'Change the file (#1)');
+  shas.conflict = commit(
+    seed,
+    { 'con`flict.txt': 'main\nunchanged line\n', 'clean.txt': 'main\n' },
+    'Change the file (#1)'
+  );
   shas.empty = commit(seed, { 'b.txt': 'b\n' }, 'Add b (#2)');
   shas.changeset = commit(
     seed,
@@ -91,11 +96,16 @@ type Run = {
   log: string;
 };
 
+const STACK_BASE = 'lower-branch';
+
 async function backport(
   prNumber: number,
   sdkVersion: number,
   mergeSha: string,
-  options: Partial<BackportOptions> = {}
+  {
+    stackBelow = [],
+    ...options
+  }: Omit<Partial<BackportOptions>, 'stackBelow'> & { stackBelow?: StackEntry[] | Error } = {}
 ): Promise<Run> {
   const run: Run = { comments: [], log: '' };
   const github: GitHub = {
@@ -110,6 +120,22 @@ async function backport(
         return false;
       }
     },
+    branchHasCherryPickAsync: async (branch, sha, since) =>
+      git(
+        origin,
+        'log',
+        '--format=%H',
+        `--since=${since}`,
+        '--fixed-strings',
+        `--grep=(cherry picked from commit ${sha})`,
+        `refs/heads/${branch}`
+      ) !== '',
+    readStackBelowAsync: async () => {
+      if (stackBelow instanceof Error) {
+        throw stackBelow;
+      }
+      return stackBelow;
+    },
   };
   try {
     run.result = await backportAsync({
@@ -117,8 +143,8 @@ async function backport(
       prNumber,
       sdkVersion,
       mergeSha,
-      baseBranch: 'main',
       author: 'octocat',
+      baseBranch: 'main',
       dryRun: false,
       github,
       log: (message) => {
@@ -151,10 +177,11 @@ describe('backportAsync', () => {
     const run = await backport(1, 90, shas.conflict);
 
     assert.equal(run.error, undefined);
+    assert.deepEqual(run.result, { sdk: 90, base: before });
     assert.equal(run.comments.length, 1);
     assert.ok(
       run.comments[0].startsWith(
-        `#1 The cherry-pick of ${shas.conflict} onto \`sdk-90\` has conflicts, so the bot did not backport it. These files conflict:\n\n\`\`\`\nconflict.txt\n\`\`\`\n\nTo backport it by hand:`
+        `#1 The cherry-pick of ${shas.conflict} onto \`sdk-90\` has conflicts, so the bot will try to prepare a draft PR. These files conflict:\n\n\`\`\`\nconflict.txt\n\`\`\`\n\nTo backport it by hand:`
       ),
       run.comments[0]
     );
@@ -193,6 +220,179 @@ describe('backportAsync', () => {
       assert.equal(run.error, undefined);
       assert.deepEqual(run.comments, []);
       assert.equal(remoteBranch(`bot/sdk-${sdkVersion}-cherry-pick-51`), null);
+    }
+  });
+});
+
+describe('draft backports', () => {
+  function checkoutCandidate() {
+    const temp = fs.mkdtempSync(path.join(root, 'draft-'));
+    const repo = path.join(temp, 'candidate');
+    git(root, 'clone', '-q', origin, repo);
+    git(repo, 'checkout', '-q', '--detach', 'origin/sdk-90');
+    return { temp, repo };
+  }
+
+  it('preserves the clean changes and publishes a resolved draft once', async () => {
+    const { temp, repo } = checkoutCandidate();
+    let base = git(repo, 'rev-parse', 'HEAD');
+    git(origin, 'branch', 'sdk-93', base);
+    const draft = await prepareDraftAsync(
+      repo,
+      shas.conflict,
+      1,
+      'octocat',
+      'sdk-93',
+      (diff, files) => {
+        assert.match(diff, /Change the file/);
+        assert.deepEqual(
+          files.map(({ file }) => file),
+          ['con`flict.txt']
+        );
+        return [['sdk fix\n']];
+      }
+    );
+    assert.deepEqual(draft, { rebuild: [], resolvedFiles: ['con`flict.txt'] });
+    assert.equal(git(repo, 'show', 'HEAD:con`flict.txt'), 'sdk fix\nunchanged line');
+    assert.equal(git(repo, 'show', 'HEAD:clean.txt'), 'main');
+    assert.match(git(repo, 'log', '-1', '--format=%B'), new RegExp(shas.conflict));
+
+    const fork = path.join(temp, 'fork');
+    git(root, 'init', '-q', '--bare', fork);
+    git(repo, 'config', `url.file://${fork}.insteadOf`, 'https://github.com/expo-bot/expo.git');
+    const calls = path.join(temp, 'calls');
+    fs.writeFileSync(
+      path.join(temp, 'gh'),
+      `#!/bin/sh
+echo "$@" >> "$RUNNER_TEMP/calls"
+case "$1 $2" in
+  "pr create")
+    if [ -f "$RUNNER_TEMP/fail-create" ]; then exit 1; fi
+    echo "https://example.com/draft" ;;
+  "pr view") echo "$DRAFT_STATE" ;;
+  "api "*) exit "$REVIEW_EXIT_CODE" ;;
+esac
+`,
+      { mode: 0o755 }
+    );
+    const openDraft = {
+      number: 42,
+      state: 'OPEN',
+      latestReviews: [],
+      reviewRequests: [{ slug: 'router' }],
+    };
+    const publish = (existing: string, state: object = openDraft, reviewExitCode = 0) =>
+      execFileSync(
+        'bash',
+        [path.resolve(__dirname, '../../../.github/scripts/sdk-backport/publish.sh')],
+        {
+          env: {
+            ...GIT_ENV,
+            PATH: `${temp}:${process.env.PATH}`,
+            GIT_ALLOW_PROTOCOL: 'file',
+            RUNNER_TEMP: temp,
+            BASE: base,
+            MERGE_SHA: shas.conflict,
+            SDK: '93',
+            PR_NUMBER: '1',
+            PR_AUTHOR: 'octocat',
+            DRAFT_BRANCH: 'bot/sdk-93-cherry-pick-1-retry-41',
+            DRAFT_STATE: JSON.stringify(state),
+            REVIEW_EXIT_CODE: String(reviewExitCode),
+            GITHUB_REPOSITORY: 'expo/expo',
+            GITHUB_SERVER_URL: 'https://github.com',
+            GITHUB_RUN_ID: '100',
+            FILES: JSON.stringify(draft.resolvedFiles),
+            REBUILD: 'skipped',
+            EXISTING_PR: existing,
+          },
+        }
+      );
+    const pushed = git(repo, 'rev-parse', 'HEAD');
+    const ref = 'refs/heads/bot/sdk-93-cherry-pick-1-retry-41';
+    const advanced = git(
+      origin,
+      'commit-tree',
+      `${base}^{tree}`,
+      '-p',
+      base,
+      '-m',
+      'Another backport'
+    );
+    git(origin, 'update-ref', 'refs/heads/sdk-93', advanced);
+    const failCreate = path.join(temp, 'fail-create');
+    fs.writeFileSync(failCreate, '');
+    assert.throws(() => publish(''));
+    assert.equal(git(fork, 'rev-parse', ref), pushed);
+    fs.unlinkSync(failCreate);
+    git(repo, 'fetch', '-q', 'origin', 'sdk-93');
+    git(repo, 'checkout', '-q', '--detach', advanced);
+    git(repo, 'cherry-pick', pushed);
+    base = advanced;
+    publish('');
+    assert.equal(git(fork, 'rev-parse', ref), pushed);
+    const edit = git(fork, 'commit-tree', `${ref}^{tree}`, '-p', ref, '-m', 'Maintainer edit');
+    git(fork, 'update-ref', ref, edit);
+    publish('https://example.com/draft');
+    const request =
+      'api repos/expo/expo/pulls/42/requested_reviewers --silent -f reviewers[]=octocat';
+    for (const state of [
+      { reviewRequests: [{ login: 'Octocat' }] },
+      { latestReviews: [{ author: { login: 'octocat' } }] },
+      { state: 'CLOSED' },
+    ]) {
+      publish('https://example.com/draft', { ...openDraft, ...state });
+    }
+    assert.equal(git(fork, 'rev-parse', ref), edit);
+    assert.equal(remoteBranch('sdk-93'), base);
+    const published = fs.readFileSync(calls, 'utf8');
+    assert.equal(published.split('\n').filter((line) => line === request).length, 2);
+    publish('https://example.com/draft', openDraft, 1);
+    assert.match(
+      fs.readFileSync(calls, 'utf8'),
+      /pr comment 1 .*https:\/\/example.com\/draft .*could not request a review from @octocat/
+    );
+    assert.equal(published.match(/pr create /g)?.length, 2);
+    assert.match(
+      published,
+      /--draft --base sdk-93 --head expo-bot:bot\/sdk-93-cherry-pick-1-retry-41/
+    );
+  });
+
+  it('uses structured replacements even when the model includes prose', () => {
+    const { temp, repo } = checkoutCandidate();
+    fs.writeFileSync(
+      path.join(temp, 'claude'),
+      `#!/bin/sh
+cat >/dev/null
+printf '%s' '{"result":"Applied the fix.","structured_output":{"replacements":[["sdk fix\\n"]]}}'
+`,
+      { mode: 0o755 }
+    );
+    execFileSync(process.execPath, [path.join(__dirname, 'DraftBackport.js')], {
+      env: {
+        ...GIT_ENV,
+        PATH: `${temp}:${process.env.PATH}`,
+        CANDIDATE: repo,
+        MERGE_SHA: shas.conflict,
+        PR_NUMBER: '1',
+        PR_AUTHOR: 'octocat',
+        SDK: '90',
+        BACKPORT_MODEL: 'test',
+        GITHUB_OUTPUT: path.join(temp, 'output'),
+      },
+    });
+    assert.equal(git(repo, 'show', 'HEAD:con`flict.txt'), 'sdk fix\nunchanged line');
+  });
+
+  it('leaves the SDK tip alone when Claude declines or returns an invalid hunk', async () => {
+    for (const answer of [null, [['<<<<<<< HEAD\n']], [['missing final newline']]]) {
+      const { repo } = checkoutCandidate();
+      await assert.rejects(
+        prepareDraftAsync(repo, shas.conflict, 1, 'octocat', 'sdk-90', () => answer),
+        answer === null ? /could not resolve every/ : /Invalid resolution/
+      );
+      assert.equal(git(repo, 'rev-parse', 'HEAD'), remoteBranch('sdk-90'));
     }
   });
 });
@@ -351,14 +551,146 @@ exec "${REAL_GIT}" "$@"
     }
   });
 
-  it('pushes nothing and comments once when the pull request did not merge into main', async () => {
+  it('pushes nothing and comments once when the merge commit is not on main', async () => {
     const before = createTargetBranch('sdk-68', 'sdk-90');
-    const run = await backport(45, 68, shas.changeset, { baseBranch: 'sdk-57' });
+    const seed = path.join(root, 'seed');
+    git(seed, 'checkout', '-q', '-b', 'feature', 'main');
+    let featureSha: string;
+    try {
+      featureSha = commit(seed, { 'feature.txt': 'feature\n' }, 'Add a feature (#47)');
+      git(seed, 'push', '-q', origin, 'feature');
+    } finally {
+      git(seed, 'checkout', '-q', 'main');
+    }
+    const run = await backport(47, 68, featureSha);
 
     assert.ok(run.error);
     assert.equal(remoteBranch('sdk-68'), before);
     assert.equal(run.comments.length, 1);
-    assert.match(run.comments[0], /^#45 [^\n]*only pull requests that merged into `main`/);
+    assert.match(
+      run.comments[0],
+      new RegExp(`^#47 [^\\n]*merge commit ${featureSha} of this pull request is not on \`main\``)
+    );
+    assertNoTemporaryWorktree();
+  });
+
+  it('refuses a stacked pull request until the pull request below it is on sdk-NN, then backports it', async () => {
+    const before = createTargetBranch('sdk-56', 'sdk-90');
+    const lowerSha = commitOnMain({ 'stack-1.txt': 'one\n' }, 'Add a lower change (#48)');
+    const upperSha = commitOnMain({ 'stack-2.txt': 'two\n' }, 'Add an upper change (#49)');
+    const stackBelow = [
+      { number: 48, labels: ['sdk-56'], mergeSha: lowerSha, mergedAt: '2000-01-01T00:00:00Z' },
+    ];
+
+    const refused = await backport(49, 56, upperSha, { stackBelow, baseBranch: STACK_BASE });
+    assert.ok(refused.error);
+    assert.equal(remoteBranch('sdk-56'), before);
+    assert.equal(refused.comments.length, 1);
+    assert.match(refused.comments[0], /^#49 [^\n]*#48 is not on `sdk-56`/);
+
+    assert.equal((await backport(48, 56, lowerSha)).error, undefined);
+    const accepted = await backport(49, 56, upperSha, { stackBelow, baseBranch: STACK_BASE });
+    assert.equal(accepted.error, undefined);
+    const tip = remoteBranch('sdk-56')!;
+    assert.equal(git(origin, 'log', '-1', '--format=%s', tip), 'Add an upper change (#49)');
+    assert.equal(git(origin, 'log', '-1', '--format=%s', `${tip}^`), 'Add a lower change (#48)');
+    assertNoTemporaryWorktree();
+  });
+
+  it('refuses a stacked pull request when the pull request below it does not have the sdk-NN label', async () => {
+    const before = createTargetBranch('sdk-57', 'sdk-90');
+    const lowerSha = commitOnMain({ 'stack-3.txt': 'three\n' }, 'Add a lower change (#50)');
+    const upperSha = commitOnMain({ 'stack-4.txt': 'four\n' }, 'Add an upper change (#51)');
+
+    const run = await backport(51, 57, upperSha, {
+      baseBranch: STACK_BASE,
+      stackBelow: [
+        { number: 50, labels: ['sdk-90'], mergeSha: lowerSha, mergedAt: '2000-01-01T00:00:00Z' },
+      ],
+    });
+    assert.ok(run.error);
+    assert.equal(remoteBranch('sdk-57'), before);
+    assert.equal(run.comments.length, 1);
+    assert.match(run.comments[0], /^#51 [^\n]*#50 does not have the `sdk-57` label/);
+    assertNoTemporaryWorktree();
+  });
+
+  it('backports a stacked pull request when the pull request below it is on sdk-NN without the label', async () => {
+    createTargetBranch('sdk-58', 'sdk-90');
+    const lowerSha = commitOnMain({ 'stack-5.txt': 'five\n' }, 'Add a lower change (#52)');
+    const upperSha = commitOnMain({ 'stack-6.txt': 'six\n' }, 'Add an upper change (#53)');
+    assert.equal((await backport(52, 58, lowerSha)).error, undefined);
+
+    const run = await backport(53, 58, upperSha, {
+      baseBranch: STACK_BASE,
+      stackBelow: [
+        { number: 52, labels: [], mergeSha: lowerSha, mergedAt: '2000-01-01T00:00:00Z' },
+      ],
+    });
+    assert.equal(run.error, undefined);
+    assert.equal(git(origin, 'log', '-1', '--format=%s', 'sdk-58'), 'Add an upper change (#53)');
+    assertNoTemporaryWorktree();
+  });
+
+  it('refuses a stacked pull request when the pull request below it is not merged', async () => {
+    const before = createTargetBranch('sdk-59', 'sdk-90');
+    const upperSha = commitOnMain({ 'stack-7.txt': 'seven\n' }, 'Add an upper change (#55)');
+
+    const run = await backport(55, 59, upperSha, {
+      baseBranch: STACK_BASE,
+      stackBelow: [{ number: 54, labels: ['sdk-59'] }],
+    });
+    assert.ok(run.error);
+    assert.equal(remoteBranch('sdk-59'), before);
+    assert.equal(run.comments.length, 1);
+    assert.match(run.comments[0], /^#55 [^\n]*#54 is not merged/);
+    assertNoTemporaryWorktree();
+  });
+
+  it('pushes nothing and comments once when the stack read fails', async () => {
+    const before = createTargetBranch('sdk-85', 'sdk-90');
+    const sha = commitOnMain({ 'stack-8.txt': 'eight\n' }, 'Add a change (#56)');
+
+    const run = await backport(56, 85, sha, {
+      baseBranch: STACK_BASE,
+      stackBelow: new Error('GraphQL failed'),
+    });
+    assert.ok(run.error);
+    assert.equal(remoteBranch('sdk-85'), before);
+    assert.equal(run.comments.length, 1);
+    assert.match(run.comments[0], /^#56 The backport to `sdk-85` failed\./);
+    assertNoTemporaryWorktree();
+  });
+
+  it('does not read the stack of a pull request whose base branch is main', async () => {
+    createTargetBranch('sdk-86', 'sdk-90');
+    const sha = commitOnMain({ 'stack-10.txt': 'ten\n' }, 'Add a change (#58)');
+
+    const run = await backport(58, 86, sha, { stackBelow: new Error('GraphQL failed') });
+    assert.equal(run.error, undefined);
+    assert.equal(git(origin, 'log', '-1', '--format=%s', 'sdk-86'), 'Add a change (#58)');
+    assertNoTemporaryWorktree();
+  });
+
+  it('comments that the change is already on sdk-NN for a stacked pull request that merged into sdk-NN', async () => {
+    createTargetBranch('sdk-55', 'sdk-90');
+    const seed = path.join(root, 'seed');
+    git(seed, 'fetch', '-q', origin, 'sdk-55');
+    git(seed, 'checkout', '-q', '--detach', 'FETCH_HEAD');
+    let sha: string;
+    try {
+      sha = commit(seed, { 'stack-9.txt': 'nine\n' }, 'Add an upper change (#57)');
+      git(seed, 'push', '-q', origin, 'HEAD:refs/heads/sdk-55');
+    } finally {
+      git(seed, 'checkout', '-q', 'main');
+    }
+
+    const run = await backport(57, 55, sha);
+    assert.equal(run.error, undefined);
+    assert.equal(remoteBranch('sdk-55'), sha);
+    assert.deepEqual(run.comments, [
+      `#57 This change is already on \`sdk-55\`: the branch contains ${sha}. No backport was made.`,
+    ]);
     assertNoTemporaryWorktree();
   });
 
@@ -642,6 +974,12 @@ new file mode 100644
     const linked = commit(seed, { 'outside/CHANGELOG.md': CHANGELOG }, 'Link the changelog');
     git(seed, 'checkout', '-q', 'main');
     git(seed, 'push', '-q', origin, `${linked}:refs/heads/sdk-79`);
+    const candidate = path.join(root, 'candidate');
+    git(root, 'clone', '-q', '--branch', 'sdk-79', origin, candidate);
+    await assert.rejects(
+      prepareDraftAsync(candidate, shas.changeset, 45, 'octocat', 'sdk-79', () => null),
+      /is not a regular file on `sdk-79`/
+    );
     const run = await backport(45, 79, shas.changeset);
 
     assert.ok(run.error);
